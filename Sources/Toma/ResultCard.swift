@@ -8,7 +8,8 @@ import AVKit
 ///
 /// - Click a word → save in that format.
 /// - The copy glyph → the suggested format goes to the clipboard, ready to paste.
-/// - Do nothing for 6 s, or swipe the card right → save in the suggested format.
+/// - Do nothing for 6 s, or swipe the card right → save in the suggested format
+///   (a card reopened after a cancelled save waits for a choice instead).
 ///   (Like screenshots: ignoring it is the fast path, and it never loses a recording.)
 /// - Drag the thumbnail into Finder, Mail, Slack… → the file is delivered there, in the
 ///   suggested format, and nowhere else.
@@ -29,6 +30,7 @@ final class ResultCard {
 
     private let clip: Clip
     private let suggested: Format
+    private let autoSave: Bool
     private let decided = OneShot<Choice>()
     private var panel: NSPanel?
     private var timeout: Task<Void, Never>?
@@ -42,9 +44,10 @@ final class ResultCard {
 
     private static let lifetime: Duration = .seconds(6)
 
-    init(_ clip: Clip, suggesting suggested: Format) {
+    init(_ clip: Clip, suggesting suggested: Format, autoSave: Bool = true) {
         self.clip = clip
         self.suggested = suggested
+        self.autoSave = autoSave
     }
 
     /// Shows the card and resolves exactly once; the window is gone before it returns.
@@ -67,7 +70,7 @@ final class ResultCard {
 
     private func restartTimeout() {
         timeout?.cancel()
-        guard !hovering, !dragging, preview == nil else { return }
+        guard autoSave, !hovering, !dragging, preview == nil else { return }
         timeout = Task { [weak self, suggested] in
             try? await Task.sleep(for: Self.lifetime)
             guard !Task.isCancelled else { return }

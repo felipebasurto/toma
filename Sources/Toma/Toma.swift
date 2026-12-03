@@ -17,19 +17,31 @@ final class Toma {
         /// The result card is on screen; it resolves itself (button, drag or timeout).
         case reviewing(ResultCard)
         /// The chosen file is being written; 0…1.
-        case saving(Double)
+        case saving(Format, Double)
     }
 
     private(set) var phase: Phase = .idle {
-        didSet { statusItem.render(phase) }
+        didSet {
+            statusItem.render(phase)
+            if case .saving(let format, let progress) = phase {
+                savingBadge.render(format, progress: progress)
+            } else {
+                savingBadge.hide()
+            }
+        }
     }
     private let statusItem: StatusItem
+    private let savingBadge = SavingBadge()
+    private var activeSave: Task<Void, any Error>?
+    private var saveWasCancelled = false
     /// The hotkey was pressed while the card was up: save it and go straight to a new selection.
     private var againAfterSaving = false
 
     init(updater: Updater) {
         statusItem = StatusItem(updater: updater)
         statusItem.onPress = { [unowned self] in toggle() }
+        statusItem.onCancelSave = { [unowned self] in cancelSaving() }
+        savingBadge.onCancel = { [unowned self] in cancelSaving() }
         statusItem.render(phase)
     }
 
@@ -78,30 +90,84 @@ final class Toma {
 
         let suggested = Library.preferredFormat
         Library.prepare(clip, as: suggested)                     // likely choice encodes while the card is up
-        let card = ResultCard(clip, suggesting: suggested)
-        phase = .reviewing(card)
-        let choice = await card.choice()
+        var choice = await review(clip, suggesting: suggested, autoSave: true)
 
-        phase = .saving(0)
-        let progress: @Sendable (Double) -> Void = { value in
-            Task { @MainActor [weak self] in
-                if case .saving = self?.phase { self?.phase = .saving(value) }
-            }
-        }
-        do {
+        while true {
             switch choice {
-            case .discard: Library.discard(clip)
-            case .delivered: break
-            case .save(let format): try await Library.save(clip, as: format, progress: progress)
-            case .copy(let format):
-                try await Library.copy(clip, as: format, progress: progress)
-                statusItem.flash()
+            case .discard:
+                Library.discard(clip)
+                return
+            case .delivered:
+                return
+            case .save(let format), .copy(let format):
+                let copying = choice == .copy(format)
+                do {
+                    try await runSave(clip, as: format, copying: copying)
+                    if copying { statusItem.flash() }
+                    return
+                } catch {
+                    if saveWasCancelled {
+                        choice = await review(clip, suggesting: format, autoSave: false)
+                        continue
+                    }
+                    // Never lose a recording: if an export fails, the master still is a valid MP4.
+                    guard format != .mp4 else { present(error); return }
+                    do {
+                        try await runSave(clip, as: .mp4, copying: false)
+                        return
+                    } catch {
+                        if saveWasCancelled {
+                            choice = await review(clip, suggesting: format, autoSave: false)
+                            continue
+                        }
+                        present(error)
+                        return
+                    }
+                }
             }
-        } catch {
-            // Never lose a recording: if an export fails, the master still is a valid MP4.
-            if (try? await Library.save(clip, as: .mp4)) != nil { return }
-            present(error)
         }
+    }
+
+    private func review(_ clip: Clip, suggesting format: Format, autoSave: Bool) async -> ResultCard.Choice {
+        let card = ResultCard(clip, suggesting: format, autoSave: autoSave)
+        phase = .reviewing(card)
+        return await card.choice()
+    }
+
+    private func runSave(_ clip: Clip, as format: Format, copying: Bool) async throws {
+        saveWasCancelled = false
+        savingBadge.prepare(screen: NSScreen.with(displayID: clip.region.displayID))
+        phase = .saving(format, 0)
+        let progress: @Sendable (Double) -> Void = { [weak self] value in
+            Task { @MainActor [weak self] in
+                guard let self, case .saving(let current, let previous) = self.phase, current == format else { return }
+                let clamped = min(1, max(0, value))
+                let percent = Int((clamped * 100).rounded(.down))
+                guard clamped == 1 || percent != Int((previous * 100).rounded(.down)) else { return }
+                self.phase = .saving(format, clamped)
+            }
+        }
+        let operation = Task {
+            if copying {
+                try await Library.copy(clip, as: format, progress: progress)
+            } else {
+                _ = try await Library.save(clip, as: format, progress: progress)
+            }
+        }
+        activeSave = operation
+        do {
+            try await operation.value
+            activeSave = nil
+        } catch {
+            activeSave = nil
+            throw error
+        }
+    }
+
+    private func cancelSaving() {
+        guard case .saving = phase else { return }
+        saveWasCancelled = true
+        activeSave?.cancel()
     }
 
     /// Shows the chosen area, outlined as it will be recorded, until the user records it, draws it

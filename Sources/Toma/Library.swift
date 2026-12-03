@@ -106,13 +106,20 @@ enum Library {
     /// fresh name. Never overwrites; a partial file never appears.
     @discardableResult
     static func save(_ clip: Clip, as format: Format, to exact: URL? = nil,
-                     progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws(TomaError) -> URL {
+                     progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
         let url = exact ?? uniqueURL(in: destination, base: fileName(), ext: format.fileExtension)
+        var encoded: URL?
         do {
-            let encoded = try await encode(clip, as: format, progress: progress)
-            try FileManager.default.moveItem(at: encoded, to: url)
+            try Task.checkCancellation()
+            let produced = try await encode(clip, as: format, progress: progress)
+            encoded = produced
+            try Task.checkCancellation()
+            try FileManager.default.moveItem(at: produced, to: url)
+        } catch let error as CancellationError {
+            if let encoded, !clip.files.contains(encoded) { try? FileManager.default.removeItem(at: encoded) }
+            throw error
         } catch {
-            throw .exportFailed(underlying: "\(error)")
+            throw TomaError.exportFailed(underlying: "\(error)")
         }
         discard(clip)
         UserDefaults.standard.set(format.rawValue, forKey: "formato")
@@ -122,7 +129,7 @@ enum Library {
     /// Puts the clip on the clipboard as a file, ready to paste into Slack, Mail or Finder.
     /// The file lives in Toma's cache (cleared after a day), so copying doesn't clutter the folder.
     static func copy(_ clip: Clip, as format: Format,
-                     progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws(TomaError) {
+                     progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws {
         let folder = clipboardFolder
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = try await save(clip, as: format, to: uniqueURL(in: folder, base: fileName(), ext: format.fileExtension),
@@ -174,15 +181,25 @@ enum Library {
     /// MP4 or HEVC with at most one audio track, that is the clip's own file.
     private static func encode(_ clip: Clip, as format: Format,
                                progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        try Task.checkCancellation()
         if let job = prepared[clip.master] {
             if job.format == format {
                 prepared[clip.master] = nil
                 job.relay.forward(to: progress)
-                if let url = try? await job.task.value { return url }
+                let url = try? await withTaskCancellationHandler {
+                    try await job.task.value
+                } onCancel: {
+                    job.task.cancel()
+                }
+                if let url {
+                    try Task.checkCancellation()
+                    return url
+                }
             } else {
                 discardPrepared(clip)
             }
         }
+        try Task.checkCancellation()
         return try await produce(clip, as: format, policy: Preferences.gifSize.policy, progress: progress)
     }
 
@@ -195,8 +212,10 @@ enum Library {
         }
     }
 
+    @concurrent
     private nonisolated static func produce(_ clip: Clip, as format: Format, policy: GIFPolicy,
                                             progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        try Task.checkCancellation()
         let live: URL? = switch format {
         case .mp4: clip.master
         case .hevc: clip.hevc
@@ -206,13 +225,19 @@ enum Library {
 
         try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         let target = scratch.appending(path: "\(UUID().uuidString).\(format.fileExtension)")
-        if let live {
-            // Mac sound and microphone are separate tracks; many players only play the first.
-            try await Transcoder.run(live, to: target, format: format, copyVideo: true, progress: progress)
-        } else if format == .gif {
-            try await GIFEncoder.encode(clip, policy: policy, to: target, progress: progress)
-        } else {
-            try await Transcoder.run(clip.source, to: target, format: format, copyVideo: false, progress: progress)
+        do {
+            if let live {
+                // Mac sound and microphone are separate tracks; many players only play the first.
+                try await Transcoder.run(live, to: target, format: format, copyVideo: true, progress: progress)
+            } else if format == .gif {
+                try await GIFEncoder.encode(clip, policy: policy, to: target, progress: progress)
+            } else {
+                try await Transcoder.run(clip.source, to: target, format: format, copyVideo: false, progress: progress)
+            }
+            try Task.checkCancellation()
+        } catch {
+            try? FileManager.default.removeItem(at: target)
+            throw error
         }
         return target
     }
@@ -483,12 +508,40 @@ private nonisolated enum GIFEncoder {
         let writer = try GIF.Writer(url: url, width: width, height: height)
         // Encodes in flight, oldest first; written in order. The window bounds memory: twice the
         // cores, but no more than ~256 MB of frames, so a large GIF stays light on an 8 GB Mac.
-        var inFlight: [Task<Data, Never>] = []
+        var inFlight: [Task<Data, any Error>] = []
         let window = max(2, min(2 * ProcessInfo.processInfo.activeProcessorCount, 256_000_000 / (width * height * 4)))
         defer { for task in inFlight { task.cancel() } }
+
+        // Decode/diff work is roughly one unit per sampled tick; encoding one changed frame costs
+        // several of those. Estimate the total frames from the change rate seen so far, then count
+        // both scanning and completed encodes. The ratio can only improve as work finishes.
+        let encodeCost = 8.0
+        var scannedTicks = 0, changedFrames = 0, completedFrames = 0
+        var reported = 0.0
+        func report() {
+            guard scannedTicks > 0 else { return }
+            let density = Double(changedFrames) / Double(scannedTicks)
+            let estimatedFrames = max(Double(changedFrames), density * Double(ticks))
+            let estimatedTotal = Double(ticks) + encodeCost * estimatedFrames
+            let completed = Double(scannedTicks) + encodeCost * Double(completedFrames)
+            let value = min(0.98, 0.98 * completed / estimatedTotal)
+            if value > reported { reported = value; progress(value) }
+        }
+        func appendNext() async throws {
+            let first = inFlight.removeFirst()
+            let data = try await withTaskCancellationHandler {
+                try await first.value
+            } onCancel: {
+                first.cancel()
+            }
+            try Task.checkCancellation()
+            try writer.append(data)
+            completedFrames += 1
+            report()
+        }
         func submit(_ delta: GIF.Delta, centiseconds cs: Int) async throws {
-            inFlight.append(Task.detached(priority: .userInitiated) { GIF.encode(delta, centiseconds: cs) })
-            while inFlight.count >= window { try writer.append(await inFlight.removeFirst().value) }
+            inFlight.append(Task.detached(priority: .userInitiated) { try GIF.encode(delta, centiseconds: cs) })
+            while inFlight.count >= window { try await appendNext() }
         }
 
         var differ = GIF.Differ()
@@ -498,22 +551,25 @@ private nonisolated enum GIFEncoder {
 
         for tick in 0..<ticks {
             try Task.checkCancellation()
+            scannedTicks = tick + 1
             let t = Double(tick) / fps
             while let sample = next, sample.presentationTimeStamp.seconds <= t + 0.0001 {
                 if let buffer = sample.imageBuffer { current = buffer }
                 next = output.copyNextSampleBuffer()
             }
             if current == nil, let sample = next, let buffer = sample.imageBuffer { current = buffer }
-            guard let buffer = current, buffer !== drawn else { continue }
-            drawn = buffer
-
-            guard let delta = differ.delta(render(buffer)) else { continue }   // nothing visible changed
-            if let p = pending { try await submit(p.delta, centiseconds: centiseconds(p.start, tick)) }
-            pending = (delta, tick)
-            if tick % 10 == 0 { progress(Double(tick) / Double(ticks)) }
+            if let buffer = current, buffer !== drawn {
+                drawn = buffer
+                if let delta = differ.delta(render(buffer)) {
+                    changedFrames += 1
+                    if let p = pending { try await submit(p.delta, centiseconds: centiseconds(p.start, tick)) }
+                    pending = (delta, tick)
+                }
+            }
+            if tick % 5 == 0 { report() }
         }
         if let p = pending { try await submit(p.delta, centiseconds: max(2, centiseconds(p.start, ticks))) }
-        while !inFlight.isEmpty { try writer.append(await inFlight.removeFirst().value) }
+        while !inFlight.isEmpty { try await appendNext() }
         try writer.finish()
         progress(1)
     }

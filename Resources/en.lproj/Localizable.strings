@@ -15,7 +15,8 @@
 "Quit Toma" = "Quit Toma";
 "Stop Recording" = "Stop Recording";
 "Copied" = "Copied";
-"Saving GIF" = "Saving GIF";
+"Saving %@…" = "Saving %@…";
+"Cancel Saving" = "Cancel Saving";
 "Sharp" = "Sharp";
 "Light" = "Light";
 "Full resolution, 20 fps" = "Full resolution, 20 fps";

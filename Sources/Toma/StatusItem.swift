@@ -9,16 +9,19 @@ import ServiceManagement
 ///   An available update adds one item on top.
 /// - recording: a stop glyph + monospaced elapsed time, "■ 0:42". Click → stop (no menu:
 ///   when recording there is exactly one thing to do).
-/// - saving: a ring that fills as the file is written; a checkmark flashes after a copy.
+/// - saving: a ring that fills plus the percentage; click shows the live state and Cancel.
+///   A checkmark flashes after a copy.
 /// - busy / reviewing: the idle icon, dimmed.
-final class StatusItem: NSObject {
+final class StatusItem: NSObject, NSMenuDelegate {
     /// Set once by Toma. Called for "Record Region" and for any click while recording.
     var onPress: () -> Void = {}
+    var onCancelSave: () -> Void = {}
 
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let updater: Updater
     private var ticker: Timer?
     private var phase: Toma.Phase = .idle
+    private var openSavingStatus: NSMenuItem?
 
     init(updater: Updater) {
         self.updater = updater
@@ -39,14 +42,26 @@ final class StatusItem: NSObject {
         button.title = ""
         button.imagePosition = .imageOnly
 
+        if case .saving(let format, let progress) = phase {
+            openSavingStatus?.title = savingTitle(format, progress: progress)
+        } else if openSavingStatus != nil {
+            openSavingStatus?.menu?.cancelTracking()
+            openSavingStatus = nil
+        }
+
         switch phase {
         case .idle:
             button.image = symbol("rectangle.dashed", "Toma")
         case .busy, .reviewing:
             button.image = symbol("rectangle.dashed", "Toma")
             button.appearsDisabled = true
-        case .saving(let progress):
-            button.image = ring(progress)
+        case .saving(let format, let progress):
+            button.image = ring(progress, format: format)
+            button.imagePosition = .imageLeading
+            let percent = Int((min(1, max(0, progress)) * 100).rounded(.down))
+            button.attributedTitle = NSAttributedString(
+                string: String(format: " %d%%", percent),
+                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)])
         case .recording(_, let since):
             button.image = symbol("stop.fill", tr("Stop Recording"), size: 9)
             button.imagePosition = .imageLeading
@@ -68,8 +83,28 @@ final class StatusItem: NSObject {
         switch phase {
         case .idle: showMenu()
         case .recording: onPress()
-        case .busy, .reviewing, .saving: break
+        case .saving(let format, let progress): showSavingMenu(format, progress: progress)
+        case .busy, .reviewing: break
         }
+    }
+
+    private func showSavingMenu(_ format: Format, progress: Double) {
+        guard let button = item.button else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let status = item("", nil)
+        status.title = savingTitle(format, progress: progress)
+        openSavingStatus = status
+        menu.delegate = self
+        menu.addItem(status)
+        menu.addItem(.separator())
+        menu.addItem(item(tr("Cancel Saving"), #selector(cancelSave)))
+        menu.popUp(positioning: nil, at: CGPoint(x: 0, y: button.bounds.height + 5), in: button)
+    }
+
+    private func savingTitle(_ format: Format, progress: Double) -> String {
+        let percent = Int((min(1, max(0, progress)) * 100).rounded(.down))
+        return "\(tr("Saving %@…", format.label)) \(percent)%"
     }
 
     private func showMenu() {
@@ -183,7 +218,12 @@ final class StatusItem: NSObject {
         }
     }
 
+    @objc func menuDidClose(_ menu: NSMenu) {
+        openSavingStatus = nil
+    }
+
     @objc private func record() { onPress() }
+    @objc private func cancelSave() { onCancelSave() }
 
     @objc private func installUpdate() {
         Task { await updater.install() }
@@ -223,8 +263,8 @@ final class StatusItem: NSObject {
         return image
     }
 
-    /// A thin ring with a filled arc: the only progress Toma ever shows.
-    private func ring(_ progress: Double) -> NSImage {
+    /// A thin ring with a filled arc.
+    private func ring(_ progress: Double, format: Format) -> NSImage {
         let image = NSImage(size: CGSize(width: 16, height: 16), flipped: false) { rect in
             let center = CGPoint(x: rect.midX, y: rect.midY)
             let track = NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2))
@@ -240,7 +280,7 @@ final class StatusItem: NSObject {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = tr("Saving GIF")
+        image.accessibilityDescription = tr("Saving %@…", format.label)
         return image
     }
 }

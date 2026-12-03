@@ -23,7 +23,8 @@
 "Quit Toma" = "Salir de Toma";
 "Stop Recording" = "Detener grabación";
 "Copied" = "Copiado";
-"Saving GIF" = "Guardando GIF";
+"Saving %@…" = "Guardando %@…";
+"Cancel Saving" = "Cancelar guardado";
 "Sharp" = "Nítido";
 "Light" = "Ligero";
 "Full resolution, 20 fps" = "Resolución completa, 20 fps";

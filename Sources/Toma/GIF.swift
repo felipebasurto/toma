@@ -220,7 +220,7 @@ nonisolated enum GIF {
     }
 
     /// One frame as GIF bytes (control extension + image), shown for `centiseconds`.
-    static func encode(_ delta: Delta, centiseconds: Int) -> Data {
+    static func encode(_ delta: Delta, centiseconds: Int) throws -> Data {
         let w = delta.frame.width
         let (bx, by, bw, bh) = (delta.x, delta.y, delta.width, delta.height)
 
@@ -228,8 +228,9 @@ nonisolated enum GIF {
         let transparentMarker: UInt32 = 1 << 24
         var region = [UInt32](repeating: 0, count: bw * bh)
         var usesTransparency = false
-        delta.frame.pixels.withUnsafeBufferPointer { cur in
+        try delta.frame.pixels.withUnsafeBufferPointer { cur in
             for y in 0..<bh {
+                try Task.checkCancellation()
                 let row = (by + y) * w + bx
                 for x in 0..<bw {
                     if let changed = delta.changed, !changed[y * bw + x] {
@@ -243,8 +244,12 @@ nonisolated enum GIF {
         }
 
         let maxColors = usesTransparency ? 255 : 256
-        let (palette, indices) = exactPalette(region, limit: maxColors, marker: transparentMarker)
-            ?? quantize(region, width: bw, height: bh, colors: maxColors, marker: transparentMarker)
+        let palette: [UInt32], indices: [UInt8]
+        if let exact = try exactPalette(region, limit: maxColors, marker: transparentMarker) {
+            (palette, indices) = exact
+        } else {
+            (palette, indices) = try quantize(region, width: bw, height: bh, colors: maxColors, marker: transparentMarker)
+        }
         let transparentIndex = palette.count            // slot after the colours
 
         let entries = palette.count + (usesTransparency ? 1 : 0)
@@ -269,19 +274,20 @@ nonisolated enum GIF {
         let mapped = usesTransparency
             ? zip(region, indices).map { $0 == transparentMarker ? UInt8(transparentIndex) : $1 }
             : indices
-        lzw(mapped, minCodeSize: max(2, bits), into: &out)
+        try lzw(mapped, minCodeSize: max(2, bits), into: &out)
         return out
     }
 
     // MARK: palette
 
     /// When the region has few colours (UI, text on flat backgrounds), use them exactly: lossless.
-    private static func exactPalette(_ region: [UInt32], limit: Int, marker: UInt32) -> ([UInt32], [UInt8])? {
+    private static func exactPalette(_ region: [UInt32], limit: Int, marker: UInt32) throws -> ([UInt32], [UInt8])? {
         var lookup: [UInt32: UInt8] = [:]
         var palette: [UInt32] = []
         var indices = [UInt8](repeating: 0, count: region.count)
         var last: UInt32 = .max, lastIndex: UInt8 = 0
         for (i, c) in region.enumerated() where c != marker {
+            if (i & 4095) == 0 { try Task.checkCancellation() }
             if c == last { indices[i] = lastIndex; continue }
             let index: UInt8
             if let known = lookup[c] {
@@ -302,14 +308,15 @@ nonisolated enum GIF {
     /// get exact entries, so they map losslessly and never pick up dither noise; the remaining
     /// slots come from a median cut over a 5-bit-per-channel histogram of everything else.
     /// Mapping is Floyd–Steinberg (serpentine, 3/4 strength) through a 6-bit nearest-colour cache.
-    private static func quantize(_ region: [UInt32], width: Int, height: Int, colors: Int, marker: UInt32) -> ([UInt32], [UInt8]) {
+    private static func quantize(_ region: [UInt32], width: Int, height: Int, colors: Int, marker: UInt32) throws -> ([UInt32], [UInt8]) {
         // Histogram, remembering whether each bin holds one exact colour.
         var count = [Int32](repeating: 0, count: 1 << 15)
         var sum = [SIMD3<Int64>](repeating: .zero, count: 1 << 15)
         var first = [UInt32](repeating: 0, count: 1 << 15)
         var pure = [Bool](repeating: true, count: 1 << 15)
         var total = 0
-        for c in region where c != marker {
+        for (i, c) in region.enumerated() where c != marker {
+            if (i & 4095) == 0 { try Task.checkCancellation() }
             let r = Int(c & 0xFF), g = Int((c >> 8) & 0xFF), b = Int((c >> 16) & 0xFF)
             let k = (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3)
             if count[k] == 0 { first[k] = c } else if pure[k], first[k] != c { pure[k] = false }
@@ -398,6 +405,7 @@ nonisolated enum GIF {
         var errCur = [SIMD3<Int32>](repeating: .zero, count: width + 2)
         var errNext = errCur
         for y in 0..<height {
+            try Task.checkCancellation()
             let leftToRight = y % 2 == 0
             for step in 0..<width {
                 let x = leftToRight ? step : width - 1 - step
@@ -433,7 +441,7 @@ nonisolated enum GIF {
     // MARK: LZW
 
     /// GIF-flavoured LZW (variable code width up to 12 bits), written as 255-byte sub-blocks.
-    private static func lzw(_ indices: [UInt8], minCodeSize: Int, into out: inout Data) {
+    private static func lzw(_ indices: [UInt8], minCodeSize: Int, into out: inout Data) throws {
         out.append(UInt8(minCodeSize))
         let clear = 1 << minCodeSize, end = clear + 1
         var codeSize = minCodeSize + 1
@@ -458,7 +466,8 @@ nonisolated enum GIF {
 
         emit(clear)
         guard var prefix = indices.first.map(Int.init) else { emit(end); return }
-        for byte in indices.dropFirst() {
+        for (i, byte) in indices.dropFirst().enumerated() {
+            if (i & 4095) == 0 { try Task.checkCancellation() }
             let key = Int32(prefix << 8 | Int(byte))
             var slot = Int(key) % tableSize
             var found = -1
