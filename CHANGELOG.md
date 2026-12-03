@@ -6,6 +6,20 @@ Todos los cambios relevantes se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-03
+
+### Añadido
+
+- **Progreso visible al guardar.** La barra de menús muestra el porcentaje junto al anillo y, si
+  el guardado tarda más de un segundo, una pastilla flotante indica el formato y el avance.
+- **Cancelar un guardado.** Al pulsar la barra de menús mientras se guarda se puede cancelar;
+  la miniatura vuelve sin cuenta atrás para elegir otro formato o descartar, sin perder la grabación.
+
+### Cambiado
+
+- El progreso de los GIF avanza también en los tramos con la pantalla quieta y las exportaciones
+  pesadas vuelven a ejecutarse fuera del hilo principal.
+
 ## [1.6.1] - 2026-11-24
 
 ### Corregido
@@ -137,7 +151,8 @@ Todos los cambios relevantes se documentan aquí. El formato sigue
 - Miniatura tras grabar con MP4 o GIF y arrastrar para compartir.
 - Grabación a resolución nativa (Retina) con ScreenCaptureKit, sin que Toma salga en el vídeo.
 
-[Unreleased]: https://github.com/felipebasurto/toma/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/felipebasurto/toma/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/felipebasurto/toma/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/felipebasurto/toma/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/felipebasurto/toma/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/felipebasurto/toma/compare/v1.4.0...v1.5.0
