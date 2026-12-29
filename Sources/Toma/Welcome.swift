@@ -37,7 +37,7 @@ final class Welcome: NSObject, NSWindowDelegate {
     // MARK: building
 
     private func build() -> NSWindow {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 530),
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 558),
                               styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -89,7 +89,7 @@ final class Welcome: NSObject, NSWindowDelegate {
         let folder = Preferences.folderRow()
         folderRow = folder
 
-        let options = NSStackView(views: [folder, login, confirm])
+        let options = NSStackView(views: [folder, Preferences.cursorRow(), login, confirm])
         options.orientation = .vertical
         options.alignment = .leading
         options.spacing = 8

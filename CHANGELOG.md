@@ -6,6 +6,32 @@ Todos los cambios relevantes se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-29
+
+### Añadido
+
+- **Selección rápida.** Pulsa ⌥⇧⌘4 y arrastra como siempre. También puedes pulsar
+  Espacio y hacer clic en una ventana para ajustar la zona a sus bordes, o pulsar
+  Retorno para grabar la pantalla bajo el puntero. La zona permanece fija aunque muevas la ventana.
+- **Cursor configurable.** Puedes ocultarlo, suavizar el movimiento, añadir desenfoque
+  al moverlo, resaltar los clics, ocultarlo en reposo y elegir entre tres tamaños.
+  Por defecto se mantiene el cursor del sistema.
+- **Grabación para agentes y scripts.** La [CLI y el servidor MCP local](https://github.com/felipebasurto/toma/blob/v1.8.0/docs/agents.md)
+  permiten consultar pantallas, previsualizar una zona, ajustarla a una ventana con
+  `window:x,y` y grabar con o sin sonido del Mac. Puedes detener la grabación en la barra de menús.
+
+### Cambiado
+
+- Al grabar desde un agente, Toma prepara solo el formato solicitado.
+- El codificador de GIF reutiliza los índices transparentes y usa una tabla de compresión más compacta.
+
+### Corregido
+
+- La selección y la confirmación muestran las dimensiones de salida cuando el vídeo
+  se reduce al límite de 4096 píxeles. El marco rojo se mantiene visible en los bordes.
+- Se conserva el final del vídeo cuando la pantalla queda quieta, también en reproductores
+  que omiten los intervalos sin fotogramas.
+
 ## [1.7.0] - 2026-12-03
 
 ### Añadido
@@ -151,7 +177,8 @@ Todos los cambios relevantes se documentan aquí. El formato sigue
 - Miniatura tras grabar con MP4 o GIF y arrastrar para compartir.
 - Grabación a resolución nativa (Retina) con ScreenCaptureKit, sin que Toma salga en el vídeo.
 
-[Unreleased]: https://github.com/felipebasurto/toma/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/felipebasurto/toma/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/felipebasurto/toma/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/felipebasurto/toma/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/felipebasurto/toma/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/felipebasurto/toma/compare/v1.5.0...v1.6.0

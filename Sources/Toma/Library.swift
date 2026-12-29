@@ -106,6 +106,7 @@ enum Library {
     /// fresh name. Never overwrites; a partial file never appears.
     @discardableResult
     static func save(_ clip: Clip, as format: Format, to exact: URL? = nil,
+                     rememberFormat: Bool = true,
                      progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
         let url = exact ?? uniqueURL(in: destination, base: fileName(), ext: format.fileExtension)
         var encoded: URL?
@@ -119,10 +120,11 @@ enum Library {
             if let encoded, !clip.files.contains(encoded) { try? FileManager.default.removeItem(at: encoded) }
             throw error
         } catch {
+            if let encoded, !clip.files.contains(encoded) { try? FileManager.default.removeItem(at: encoded) }
             throw TomaError.exportFailed(underlying: "\(error)")
         }
         discard(clip)
-        UserDefaults.standard.set(format.rawValue, forKey: "formato")
+        if rememberFormat { UserDefaults.standard.set(format.rawValue, forKey: "formato") }
         return url
     }
 
@@ -158,9 +160,10 @@ enum Library {
     }
 
     /// Where Recording writes masters and Library writes intermediate files.
-    nonisolated static var scratch: URL {
-        FileManager.default.temporaryDirectory.appending(path: "Toma", directoryHint: .isDirectory)
-    }
+    // The menu app removes its scratch folder at launch. Independent CLI / MCP processes
+    // must never clean up one another's active recordings.
+    nonisolated static let scratch: URL = FileManager.default.temporaryDirectory.appending(
+        path: AgentCLI.isCommand ? "Toma-\(UUID().uuidString)" : "Toma", directoryHint: .isDirectory)
 
     // MARK: private
 

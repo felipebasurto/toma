@@ -5,7 +5,7 @@
 <div align="center">
 
 **⇧⌘4, but for video.**
-Record a region of your Mac screen and save it as MP4, HEVC or GIF. Nothing else.
+Record a region of your Mac screen and save it as MP4, HEVC or GIF.
 
 [![Version](https://img.shields.io/github/v/release/felipebasurto/toma?label=version&color=2383E2)](https://github.com/felipebasurto/toma/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-15.3%2B-37352F)](https://github.com/felipebasurto/toma/releases/latest)
@@ -21,6 +21,7 @@ Record a region of your Mac screen and save it as MP4, HEVC or GIF. Nothing else
 
 Toma lives in the menu bar. You press a shortcut, draw a rectangle, and it records. There is
 no settings window, no account and no editor. It records a region of your screen and saves it well.
+Scripts and local agents can also [preview a region and record it through the CLI or MCP](docs/agents.md).
 
 ## Install
 
@@ -39,13 +40,17 @@ Requires macOS 15.3 or later (Sequoia 15.3 through the current release). It is u
 | | |
 |---|---|
 | <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>4</kbd> | Start: drag a region. Recording begins as soon as you let go. |
+| <kbd>Space</kbd> before dragging | Click a window to fit the region to it. Press Space again to go back to drawing. |
+| <kbd>Return</kbd> before dragging | Record the display under the pointer. In window mode, accept the highlighted area. |
 | <kbd>Space</kbd> while dragging | Move the region. |
 | <kbd>⇧</kbd> while dragging | Lock an axis. |
 | <kbd>⌥</kbd> while dragging | Grow from the centre. |
 | <kbd>Esc</kbd> | Cancel the selection. |
 | <kbd>⌥</kbd> <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>4</kbd> again, or **■ 0:07** in the bar | Stop recording. |
 
-When it ends, a thumbnail appears at the bottom right, like screenshots do:
+The region stays put even if you move the window. Anything that covers it appears in the video.
+
+When recording ends, a thumbnail appears at the bottom right, like screenshots do:
 
 - **Click it**: the clip opens big, with sound and a scrubber, so you can check it before keeping it. **Discard** (⌘⌫), **Copy** (⌘C) or **MP4 · HEVC · GIF** (Return saves the usual one). The 6 s countdown waits while it is open; Esc takes you back to the thumbnail.
 - **MP4 · HEVC · GIF**: press one to save in that format.
@@ -84,16 +89,38 @@ In the menu bar, each one shows its current value:
 - **Save to**: a folder of your choice, or the same one screenshots use (default).
 - **GIF size**: *Sharp* (full resolution, 20 fps) or *Light* (640 px, 15 fps).
 - **Sound**: no sound, the Mac's sound, or the Mac's sound and your microphone.
+- **Cursor** lets you hide the pointer, smooth movement, add motion blur, highlight clicks,
+  fade out after two seconds of inactivity or choose 1×, 1.5× or 2× size. The default keeps
+  the native pointer. Effects use a standard arrow and leave the rest of the screen sharp.
+  [Watch a seven-second recording with cursor effects](docs/assets/cursor.mp4).
 - **Confirm Area Before Recording** (off by default): after you drag a region, Toma shows a still of exactly what will be recorded, outlines it in red on screen, shows where the file will be saved (you can change it there), and asks **Record**, **Redraw** or **Cancel**. Nothing is recorded until you press Record.
-
-Both options, the folder and the confirmation, are also in the welcome window that opens the first time (and whenever you open Toma from Applications).
 - **Open at login**.
+
+The welcome window also has folder, cursor and confirmation settings. You can change the
+folder and cursor again when confirming a region.
+
+## CLI and MCP
+
+The app executable includes both interfaces. From the project root after running `./build.sh`,
+try a short recording with the cursor hidden.
+
+```sh
+TOMA="$PWD/Toma.app/Contents/MacOS/Toma"
+OUT="$(mktemp -d)"
+"$TOMA" displays
+"$TOMA" preview --region 40,60,640,360 --output "$OUT/area.png"
+"$TOMA" record --region 40,60,640,360 --duration 5 --cursor off --output "$OUT/demo.mp4"
+```
+
+Run `"$TOMA" mcp` as a local stdio server. See the [agent guide](docs/agents.md) for client
+configuration, coordinates, permissions, cursor options and how to start and stop a recording.
 
 ## Privacy
 
-Everything happens on your Mac. Toma does not connect to the internet, has no analytics and does not
-store anything outside the folder you choose. Clipboard copies are deleted after a day. Toma's own
-windows never appear in its recordings.
+Toma records and encodes locally. The menu app checks GitHub for updates. Toma has no analytics.
+Clipboard copies are deleted after a day. Toma excludes its own windows from recordings.
+When using MCP, your client receives preview images and local recording paths. Only connect
+clients you trust with the selected content.
 
 ## Build from source
 
@@ -112,13 +139,15 @@ notarizes and staples the disk image.
 
 ## How it's built
 
-About 2,500 lines of Swift in a single module, organised by what each part knows:
+One Swift module, organised by what each part knows.
 
 | File | What it knows |
 |---|---|
 | `Toma.swift` | The state (a state machine with one verb: `toggle()`) and the history of a recording. |
 | `Region.swift` | Coordinates: a region can only exist if it can be recorded exactly as drawn. |
 | `Recording.swift` | ScreenCaptureKit, permissions, and encoding while recording. |
+| `CursorSettings.swift`, `CursorMenu.swift`, `CursorRenderer.swift` | Pointer options, menus and live rendering. |
+| `AgentCLI.swift`, `MCPServer.swift`, `AgentRequest.swift`, `AgentSession.swift` | Agent commands, crop validation and recording lifecycle. |
 | `Library.swift` | Folders, names, formats and saving. |
 | `GIF.swift` | The GIF encoder. |
 | `Overlay.swift`, `ResultCard.swift`, `StatusItem.swift` | The interface. |

@@ -271,10 +271,11 @@ nonisolated enum GIF {
             let c = i < palette.count ? palette[i] : 0
             out.append(contentsOf: [UInt8(c & 0xFF), UInt8((c >> 8) & 0xFF), UInt8((c >> 16) & 0xFF)])
         }
-        let mapped = usesTransparency
-            ? zip(region, indices).map { $0 == transparentMarker ? UInt8(transparentIndex) : $1 }
-            : indices
-        try lzw(mapped, minCodeSize: max(2, bits), into: &out)
+        // The palette builders leave transparent pixels at 255. Map them to the actual
+        // transparency slot during LZW, avoiding a second index buffer and another scan
+        // of the RGBA region. Opaque frames still have all 256 colours (255 maps to itself).
+        let substitute: UInt8 = usesTransparency ? UInt8(transparentIndex) : .max
+        try lzw(indices, minCodeSize: max(2, bits), transparent: substitute, into: &out)
         return out
     }
 
@@ -284,7 +285,7 @@ nonisolated enum GIF {
     private static func exactPalette(_ region: [UInt32], limit: Int, marker: UInt32) throws -> ([UInt32], [UInt8])? {
         var lookup: [UInt32: UInt8] = [:]
         var palette: [UInt32] = []
-        var indices = [UInt8](repeating: 0, count: region.count)
+        var indices = [UInt8](repeating: .max, count: region.count)
         var last: UInt32 = .max, lastIndex: UInt8 = 0
         for (i, c) in region.enumerated() where c != marker {
             if (i & 4095) == 0 { try Task.checkCancellation() }
@@ -401,7 +402,7 @@ nonisolated enum GIF {
         }
 
         // Error rows in 1/16 units, with a 1-px border on each side.
-        var indices = [UInt8](repeating: 0, count: region.count)
+        var indices = [UInt8](repeating: .max, count: region.count)
         var errCur = [SIMD3<Int32>](repeating: .zero, count: width + 2)
         var errNext = errCur
         for y in 0..<height {
@@ -441,16 +442,17 @@ nonisolated enum GIF {
     // MARK: LZW
 
     /// GIF-flavoured LZW (variable code width up to 12 bits), written as 255-byte sub-blocks.
-    private static func lzw(_ indices: [UInt8], minCodeSize: Int, into out: inout Data) throws {
+    private static func lzw(_ indices: [UInt8], minCodeSize: Int, transparent: UInt8, into out: inout Data) throws {
         out.append(UInt8(minCodeSize))
         let clear = 1 << minCodeSize, end = clear + 1
         var codeSize = minCodeSize + 1
         var next = end + 1
 
-        // Open-addressing table: key = prefix << 8 | byte, value = code.
-        let tableSize = 5003
-        var keys = [Int32](repeating: -1, count: tableSize)
-        var values = [Int16](repeating: 0, count: tableSize)
+        // Each entry fits one word: 20-bit key (12-bit prefix + byte), 12-bit code.
+        // Codes are nonzero. Fibonacci hashing spreads long runs of one colour over the
+        // table, which stays at most half full even at the 12-bit dictionary limit.
+        let slotBits = 13, tableSize = 1 << slotBits
+        var table = [UInt32](repeating: 0, count: tableSize)
 
         var block = [UInt8](), bitBuffer: UInt32 = 0, bitCount = 0
         block.reserveCapacity(255)
@@ -465,25 +467,26 @@ nonisolated enum GIF {
         }
 
         emit(clear)
-        guard var prefix = indices.first.map(Int.init) else { emit(end); return }
-        for (i, byte) in indices.dropFirst().enumerated() {
+        func mapped(_ index: UInt8) -> UInt8 { index == .max ? transparent : index }
+        guard let first = indices.first else { emit(end); return }
+        var prefix = Int(mapped(first))
+        for (i, index) in indices.dropFirst().enumerated() {
+            let byte = mapped(index)
             if (i & 4095) == 0 { try Task.checkCancellation() }
-            let key = Int32(prefix << 8 | Int(byte))
-            var slot = Int(key) % tableSize
-            var found = -1
-            while keys[slot] != -1 {
-                if keys[slot] == key { found = Int(values[slot]); break }
-                slot = slot == 0 ? tableSize - 1 : slot - 1
+            let key = UInt32(prefix << 8 | Int(byte))
+            var slot = Int((key &* 0x9E37_79B9) >> (UInt32.bitWidth - slotBits))
+            while table[slot] != 0, table[slot] >> 12 != key {
+                slot = (slot + 1) & (tableSize - 1)
             }
-            if found >= 0 { prefix = found; continue }
+            if table[slot] != 0 { prefix = Int(table[slot] & 0xFFF); continue }
             emit(prefix)
             if next < 4096 {
-                keys[slot] = key; values[slot] = Int16(next)
+                table[slot] = key << 12 | UInt32(next)
                 if next == (1 << codeSize) { codeSize += 1 }
                 next += 1
             } else {
                 emit(clear)
-                for j in keys.indices { keys[j] = -1 }
+                for j in table.indices { table[j] = 0 }
                 codeSize = minCodeSize + 1
                 next = end + 1
             }

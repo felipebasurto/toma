@@ -4,8 +4,8 @@ import ServiceManagement
 /// The menu-bar presence. Pure rendering of `Toma.Phase` plus forwarding clicks; holds no state
 /// of its own beyond the timer that redraws elapsed time.
 ///
-/// - idle: a dashed rectangle. Click → menu: "Record Region ⌥⇧⌘4", then the three choices Toma
-///   remembers (folder, GIF size, sound), "Open at Login", "Check for Updates…", "Quit Toma".
+/// - idle: a dashed rectangle. Click → menu: "Record Region ⌥⇧⌘4", then recording options,
+///   "Open at Login", "Check for Updates…", "Quit Toma".
 ///   An available update adds one item on top.
 /// - recording: a stop glyph + monospaced elapsed time, "■ 0:42". Click → stop (no menu:
 ///   when recording there is exactly one thing to do).
@@ -31,6 +31,15 @@ final class StatusItem: NSObject, NSMenuDelegate {
         button.action = #selector(clicked)
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.imagePosition = .imageLeading
+    }
+
+    /// An agent recording only needs a menu-bar item while the stream is live.
+    func remove() {
+        ticker?.invalidate()
+        ticker = nil
+        openSavingStatus?.menu?.cancelTracking()
+        openSavingStatus = nil
+        NSStatusBar.system.removeStatusItem(item)
     }
 
     func render(_ phase: Toma.Phase) {
@@ -168,6 +177,10 @@ final class StatusItem: NSObject, NSMenuDelegate {
         }
         sound.submenu = soundMenu
         menu.addItem(sound)
+
+        let cursor = NSMenuItem(title: tr("Cursor"), action: nil, keyEquivalent: "")
+        cursor.submenu = CursorMenu()
+        menu.addItem(cursor)
 
         let confirm = item(tr("Confirm Area Before Recording"), #selector(toggleConfirmArea))
         confirm.state = Preferences.confirmsArea ? .on : .off

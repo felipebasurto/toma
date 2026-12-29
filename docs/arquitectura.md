@@ -9,8 +9,8 @@ The user wants ⇧⌘4 for video: pick a region, record it, and get an MP4 or a 
 **The user's flow (the product):**
 
 1. Press **⌥⇧⌘4** anywhere, or click the circle in the menu bar and choose **Grabar zona**. If permission is missing, an alert appears before any overlay: *"Toma necesita permiso para grabar la pantalla."* It has two buttons, **Abrir Ajustes** and **Salir**.
-2. The screens dim and the cursor becomes a crosshair, as with ⇧⌘4. Drag a rectangle. A label beside the cursor shows the real output size, `1280 × 720`. The modifiers are the same as ⇧⌘4: Space moves the rectangle, ⇧ locks an axis, ⌥ grows from the center. Esc, a right-click, or a tiny drag cancels.
-3. On release, recording starts at once. There is no countdown and no toolbar. A 1-pt hairline sits just outside the region, and the menu bar shows **■ 0:07**.
+2. The screens dim and the cursor becomes a crosshair. Drag a rectangle, press Space and click a window, or press Return for the display under the pointer. All three choose a fixed region. While dragging, Space moves the rectangle, ⇧ locks an axis and ⌥ grows from the center. Esc, a right-click, or a tiny drag cancels.
+3. Recording starts at once unless area confirmation is enabled. A 1-pt hairline marks the region, staying inside the display at its edges, and the menu bar shows **■ 0:07**.
 4. Stop with **⌥⇧⌘4** again, or by clicking **■ 0:07**. These are the same two actions that started the recording.
 5. A thumbnail slides in at the bottom right, where screenshot thumbnails appear, and plays the clip in a loop. Under it are two words, **MP4 · GIF**. The format you used last time is highlighted.
    - Click a word: the file is saved in that format.
@@ -53,6 +53,7 @@ Eight files, one target (`Sources/Toma/`). Default isolation is `MainActor`, and
 | `Toma.swift` | **the only state** (`Phase`), the session story, error presentation | `toggle()`, `phase` (read-only) |
 | `Region.swift` | all coordinate knowledge | `ScreenRegion(dragged:on:)`, `sourceRect`, `pixelSize` |
 | `Overlay.swift` | selection veil and recording frame | `select() async -> ScreenRegion?`, `frame(around:)` |
+| `WindowFrames.swift` | front-to-back window bounds shared by the picker and agent commands | `current()`, `region(at:on:)` |
 | `Recording.swift` | everything about ScreenCaptureKit and TCC | `ensureAccess()`, `start(_:)`, `stop()`, `clip` |
 | `ResultCard.swift` | the after-recording card | `present(_:suggesting:) async -> Choice` |
 | `Library.swift` | destination, naming, remembered format, GIF policy and encoder | `save(_:as:)`, `preferredFormat` |
@@ -215,3 +216,37 @@ No false positives without load. Deriving HEVC from a 5 s 2560 × 1440 MP4 takes
 ## Next implementation step
 
 Implement `ScreenRegion(dragged:on:)` and `Recording.start/stop/clip` as a spike that records a hard-coded rectangle on a Retina display to MP4. This proves `sourceRect`, pixel sizing and self-exclusion with SCRecordingOutput before any UI is built on top.
+
+## Agent capture and cursor effects
+
+The [CLI and MCP tools](agents.md) run in the same executable. Each invocation has a private
+scratch directory, so launching the menu app cannot delete a recording that another process
+is writing. Both entry points validate the same display-local rectangle. A preview uses one
+pixel per point. The movie uses the display scale and the usual hardware limit. Agent
+requests never change the menu's preferred format or cursor options.
+
+The menu keeps its choice of format after recording. Agents know their target extension
+up front, so an MP4 needs just the master. HEVC and GIF keep only the relevant extra
+encoder when the Mac has capacity.
+
+In a local comparison on an M4, each build recorded the same scrolling text at 1280 × 720
+with native cursor, no sound and no effects. We timed the capture engine from start through
+writer completion, with a two-second recording interval. Each figure is the median of
+three runs after one warm-up, normalized by recorded duration.
+
+| Cost per second of recording | 1.7.0 engine at 6a0daa6 | MP4 requested in advance |
+|---|---:|---:|
+| Process CPU time | 138 ms | 58 ms |
+| Combined size of all finalized temporary files | 791 kB | 196 kB |
+| MP4 frames refused by the writer | 0 | 0 |
+
+These are short local measurements of the engine. File size here includes the auxiliary
+encodes. The quality setting of the delivered MP4 stays the same. The separate
+[GIF benchmark](../scripts/bench-gif.swift) measures only GIF frame encoding.
+
+When the cursor is hidden or native, the capture surface goes straight to the encoders.
+Effects capture a clean image and composite a standard arrow on a separate pooled surface.
+A timer on the capture queue can render movement, clicks and idle fade on a still desktop.
+It skips unchanged images. Clicks use the mouse-down location so the ring stays on the
+target. The last image is repeated once near the stop time if the screen has been still,
+so players that ignore empty edits keep the full duration.

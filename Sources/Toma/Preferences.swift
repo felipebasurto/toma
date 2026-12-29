@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
 
-/// The few choices Toma remembers. One owner: the menu writes them, everything else reads.
+/// The few choices Toma remembers. The menu and the welcome window share these settings.
 /// (The suggested format is not here: it is a by-product of saving, owned by Library.)
 enum Preferences {
     enum GIFSize: String, CaseIterable {
@@ -57,6 +57,21 @@ enum Preferences {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "sonido") }
     }
 
+    static var cursor: CursorSettings {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: "cursor"),
+                  let settings = try? JSONDecoder().decode(CursorSettings.self, from: data),
+                  CursorSettings.scales.contains(settings.scale) else { return CursorSettings() }
+            return settings
+        }
+        set {
+            UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "cursor")
+            NotificationCenter.default.post(name: cursorDidChange, object: nil)
+        }
+    }
+
+    static let cursorDidChange = Notification.Name("TomaCursorDidChange")
+
     /// Off by default: the area is recorded as soon as it is drawn. On: the area is shown and must be
     /// confirmed (Record, Redraw or Cancel) before recording starts.
     static var confirmsArea: Bool {
@@ -78,10 +93,18 @@ enum Preferences {
     /// "Save to: [📁 Desktop]". The button shows where recordings go and changes it.
     /// Shared by the welcome window and the area confirmation.
     static func folderRow() -> NSStackView {
-        let caption = NSTextField(labelWithString: tr("Save to:"))
+        row(tr("Save to:"), button: FolderButton())
+    }
+
+    static func cursorRow() -> NSStackView {
+        row(tr("Cursor:"), button: CursorButton())
+    }
+
+    private static func row(_ title: String, button: NSButton) -> NSStackView {
+        let caption = NSTextField(labelWithString: title)
         caption.font = .systemFont(ofSize: 12)
         caption.textColor = .secondaryLabelColor
-        let row = NSStackView(views: [caption, FolderButton()])
+        let row = NSStackView(views: [caption, button])
         row.orientation = .horizontal
         row.spacing = 6
         return row

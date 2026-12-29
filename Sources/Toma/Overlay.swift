@@ -8,8 +8,8 @@ enum Overlay {
     /// Shows a faint veil on every screen with a crosshair, like ⇧⌘4.
     /// Drag draws a clear rectangle with its size in pixels ("1280 × 720") beside the cursor.
     /// Release → region; Esc, right-click, or a drag smaller than ScreenRegion.minimumSide → nil.
-    /// Modifiers are exactly ⇧⌘4's, so muscle memory transfers and nothing new is taught:
-    /// Space (held) moves the rectangle, ⇧ locks one axis, ⌥ grows from the center.
+    /// Before dragging, Space frames a window and Return selects the display under the pointer.
+    /// During a drag, Space moves the rectangle, ⇧ locks one axis, ⌥ grows from the center.
     ///
     /// Invariant: all veil windows are closed before this returns, on every path.
     static func select() async -> ScreenRegion? {
@@ -26,7 +26,7 @@ enum Overlay {
     /// Return records, Esc cancels, "Redraw" selects again.
     static func confirm(_ region: ScreenRegion, preview: CGImage?) -> Confirmation {
         NSApp.activate()
-        let (width, height) = region.pixelSize
+        let (width, height) = Recording.captureSize(region)
         let alert = NSAlert()
         alert.messageText = tr("Record this area?")
         alert.informativeText = tr("%d × %d px, exactly as shown. The red outline marks it on screen.", width, height)
@@ -41,7 +41,7 @@ enum Overlay {
         }
     }
 
-    /// The preview, fitted inside 300 × 190 pt with a hairline edge, and the "Save to" row.
+    /// The preview, fitted inside 300 × 190 pt with a hairline edge, and capture options.
     private static func confirmAccessory(preview: CGImage?, aspect: CGFloat) -> NSView {
         let width: CGFloat = 300
         var views: [NSView] = []
@@ -58,6 +58,7 @@ enum Overlay {
             views.append(image)
         }
         views.append(Preferences.folderRow())
+        views.append(Preferences.cursorRow())
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -68,11 +69,10 @@ enum Overlay {
         return stack
     }
 
-    /// A 1-pt hairline drawn *just outside* the region (so it is never inside sourceRect even
-    /// before exclusion applies), plus nothing else: no timer, no button — the menu bar has those.
-    /// Click-through so the recorded content stays usable.
+    /// Keep the click-through outline visible even at display edges. The capture filter
+    /// excludes our windows, including the outline on a full-screen recording.
     static func frame(around region: ScreenRegion) -> FrameHandle {
-        let window = chromeWindow(frame: region.frame.insetBy(dx: -2, dy: -2))
+        let window = chromeWindow(frame: region.frame.insetBy(dx: -2, dy: -2).intersection(region.displayFrame))
         window.ignoresMouseEvents = true
         window.contentView = HairlineView()
         window.orderFrontRegardless()
@@ -87,7 +87,7 @@ enum Overlay {
         func close() { window?.orderOut(nil); window = nil }
         nonisolated deinit {
             guard Thread.isMainThread else { return }
-            window?.orderOut(nil)
+            MainActor.assumeIsolated { window?.orderOut(nil) }
         }
     }
 
@@ -123,9 +123,13 @@ private final class Selection {
     private var windows: [NSWindow] = []
     private var finished = false
     private var screenObserver: NSObjectProtocol?
+    private var windowFrames: WindowFrames?
+    private var highlighted: ScreenRegion?
+    private var showHints = false
+    private var pointerScreen: NSScreen?
 
     // Drag state. `anchor` is where the drag began (or its center with ⌥).
-    private(set) var screen: NSScreen?
+    private var screen: NSScreen?
     private var anchor: CGPoint = .zero
     private var pointer: CGPoint = .zero
     private var moving = false
@@ -145,17 +149,26 @@ private final class Selection {
             window.makeKeyAndOrderFront(nil)
             windows.append(window)
         }
-        if let underPointer = windows.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) {
-            underPointer.makeKey()
-        }
+        hover(at: NSEvent.mouseLocation)
+        windows.first { $0.screen == pointerScreen }?.makeKey()
         NSCursor.crosshair.push()
+        // A quick drag should look exactly as it did before the shortcuts.
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard let self, !finished, screen == nil else { return }
+            showHints = true
+            redraw()
+        }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.finish(nil) } }
     }
 
-    /// The rectangle as drawn, clamped to the screen where the drag began. Nil before a drag.
+    var isPickingWindow: Bool { windowFrames != nil }
+
+    /// A fixed crop, whether snapped to a window or drawn by hand.
     var rect: CGRect? {
+        if isPickingWindow { return highlighted?.frame }
         guard let screen else { return nil }
         let dx = abs(pointer.x - anchor.x), dy = abs(pointer.y - anchor.y)
         let raw = fromCenter
@@ -167,14 +180,50 @@ private final class Selection {
 
     /// What the recording would be, for the size label.
     var region: ScreenRegion? {
+        if isPickingWindow { return highlighted }
         guard let screen, let rect else { return nil }
         return ScreenRegion(dragged: rect, on: screen)
     }
 
+    func hint(on display: NSScreen?) -> String? {
+        guard screen == nil, display == pointerScreen else { return nil }
+        if isPickingWindow {
+            guard let highlighted else { return tr("Point to a window   ·   Space to go back") }
+            let size = Recording.captureSize(highlighted)
+            return tr("Click to record %d × %d   ·   Space to go back", size.width, size.height)
+        }
+        return showHints ? tr("Drag for an area   ·   Space for a window   ·   ↩ for full screen") : nil
+    }
+
     // MARK: events, forwarded by every veil
 
+    func hover(at point: CGPoint) {
+        guard screen == nil else { return }
+        let display = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) }
+        let target = display.flatMap { windowFrames?.region(at: point, on: $0) }
+        guard display != pointerScreen || target != highlighted else { return }
+        pointerScreen = display
+        highlighted = target
+        redraw()
+    }
+
+    func accept(at point: CGPoint) {
+        guard screen == nil else { return }
+        if isPickingWindow {
+            // A window can move or disappear while the selector is open. Never
+            // silently substitute a different crop, especially the whole display.
+            let shown = highlighted
+            windowFrames = .current()
+            hover(at: point)
+            if let shown, shown == highlighted { finish(shown) }
+        } else if let display = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) {
+            finish(ScreenRegion(dragged: display.frame, on: display))
+        }
+    }
+
     func mouseDown(at point: CGPoint) {
-        screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        if isPickingWindow { hover(at: point); return }
+        screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) }
         anchor = point
         pointer = point
         fromCenter = NSEvent.modifierFlags.contains(.option)
@@ -182,6 +231,7 @@ private final class Selection {
     }
 
     func mouseDragged(to point: CGPoint) {
+        if isPickingWindow { hover(at: point); return }
         guard screen != nil else { return }
         var point = point
         if moving {
@@ -201,7 +251,8 @@ private final class Selection {
         redraw()
     }
 
-    func mouseUp() {
+    func mouseUp(at point: CGPoint) {
+        if isPickingWindow { accept(at: point); return }
         guard screen != nil else { return }
         finish(region)
     }
@@ -226,7 +277,13 @@ private final class Selection {
         redraw()
     }
 
-    func space(down: Bool) { moving = down && screen != nil }
+    func space(down: Bool) {
+        if screen != nil { moving = down; return }
+        guard down else { return }
+        windowFrames = windowFrames == nil ? .current() : nil
+        hover(at: NSEvent.mouseLocation)
+        redraw()
+    }
 
     func cancel() { finish(nil) }
 
@@ -252,6 +309,8 @@ private final class VeilView: NSView {
     init(selection: Selection) {
         self.selection = selection
         super.init(frame: .zero)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseMoved],
+                                       owner: self, userInfo: nil))
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -263,9 +322,10 @@ private final class VeilView: NSView {
         window!.convertPoint(toScreen: event.locationInWindow)
     }
 
+    override func mouseMoved(with event: NSEvent) { selection.hover(at: global(event)) }
     override func mouseDown(with event: NSEvent) { selection.mouseDown(at: global(event)) }
     override func mouseDragged(with event: NSEvent) { selection.mouseDragged(to: global(event)) }
-    override func mouseUp(with event: NSEvent) { selection.mouseUp() }
+    override func mouseUp(with event: NSEvent) { selection.mouseUp(at: global(event)) }
     override func rightMouseDown(with event: NSEvent) { selection.cancel() }
     override func flagsChanged(with event: NSEvent) { selection.modifiersChanged(event.modifierFlags) }
 
@@ -273,6 +333,7 @@ private final class VeilView: NSView {
         switch Int(event.keyCode) {
         case 53: selection.cancel()                                   // Esc
         case 49: if !event.isARepeat { selection.space(down: true) }  // Space
+        case 36, 76: if !event.isARepeat { selection.accept(at: NSEvent.mouseLocation) }
         default: break
         }
     }
@@ -292,6 +353,12 @@ private final class VeilView: NSView {
         NSColor(white: 0, alpha: local == nil ? 0.08 : 0.28).setFill()
         veil.fill()
 
+        if selection.isPickingWindow, let local {
+            // A fully transparent hole lets the click reach the app underneath.
+            NSColor(white: 0, alpha: 0.01).setFill()
+            local.fill()
+        }
+        if let hint = selection.hint(on: window.screen) { drawLabel(hint) }
         guard let local, local.intersects(bounds) else { return }
         let scale = window.backingScaleFactor
         let edge = NSBezierPath(rect: local.insetBy(dx: 0.5 / scale, dy: 0.5 / scale))
@@ -299,24 +366,28 @@ private final class VeilView: NSView {
         NSColor(white: 1, alpha: 0.9).setStroke()
         edge.stroke()
 
-        guard let size = selection.region?.pixelSize, selection.screen == window.screen else { return }
+        guard !selection.isPickingWindow, let region = selection.region, region.displayID == window.screen?.displayID else { return }
+        let size = Recording.captureSize(region)
         drawLabel("\(size.width) × \(size.height)", near: local)
     }
 
     /// A quiet capsule just below the bottom-right corner, flipped inside if it would leave the screen.
-    private func drawLabel(_ text: String, near rect: CGRect) {
+    private func drawLabel(_ text: String, near rect: CGRect? = nil) {
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: rect == nil ? 13 : 11, weight: .medium),
             .foregroundColor: NSColor.white,
         ]
         let string = NSAttributedString(string: text, attributes: attributes)
         let textSize = string.size()
-        var box = CGRect(x: rect.maxX - textSize.width - 12, y: rect.minY - textSize.height - 10,
+        var box = CGRect(x: bounds.midX - textSize.width / 2 - 14, y: 80,
+                         width: textSize.width + 28, height: textSize.height + 16)
+        if let rect {
+            box = CGRect(x: max(4, rect.maxX - textSize.width - 12), y: rect.minY - textSize.height - 10,
                          width: textSize.width + 12, height: textSize.height + 4)
-        if box.minY < bounds.minY + 4 { box.origin.y = rect.minY + 6 }
-        if box.minX < bounds.minX + 4 { box.origin.x = rect.minX }
-        NSColor(white: 0, alpha: 0.6).setFill()
+            if box.minY < 4 { box.origin.y = rect.minY + 6 }
+        }
+        NSColor(white: 0, alpha: rect == nil ? 0.78 : 0.6).setFill()
         NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2).fill()
-        string.draw(at: CGPoint(x: box.minX + 6, y: box.minY + 2))
+        string.draw(at: CGPoint(x: box.midX - textSize.width / 2, y: box.midY - textSize.height / 2))
     }
 }

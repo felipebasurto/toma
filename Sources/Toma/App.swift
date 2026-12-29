@@ -10,6 +10,11 @@ enum TomaApp {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)          // LSUIElement: no Dock icon, no main menu
+        if AgentCLI.isCommand {
+            Task { await AgentCLI.run(Array(CommandLine.arguments.dropFirst())) }
+            app.run()
+            return
+        }
         let delegate = AppDelegate()
         app.delegate = delegate
         app.run()

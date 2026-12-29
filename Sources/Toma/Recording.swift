@@ -8,8 +8,8 @@ import Synchronization
 /// Public surface: `ensureAccess()`, `snapshot(_:)`, `start(_:)`, `stop()`, `clip`. Callers never
 /// see SCStream, SCContentFilter, configurations, writers, or the temp files' location policy.
 ///
-/// Encodes while it records: every captured frame (native pixels, up to 60 fps, sRGB, cursor
-/// visible, sound per Preferences.audio) goes straight into hardware encoders that write the
+/// Encodes while it records: every captured frame (native pixels, up to 60 fps, sRGB, optional
+/// cursor and sound) goes straight into hardware encoders that write the
 /// deliverables themselves, so saving an MP4 or HEVC is a move, not a re-encode. One generation
 /// of compression instead of two, and colours tagged as the sRGB they are. See `Clip`.
 final class Recording {
@@ -39,14 +39,16 @@ final class Recording {
     }
 
     /// A still of `region` exactly as the recording would see it now: same filter (Toma excluded),
-    /// same crop, same pixel size. For the confirmation step; nil if it can't be taken.
-    static func snapshot(_ region: ScreenRegion) async -> CGImage? {
+    /// same crop, same output size (one pixel per point for agent previews).
+    static func snapshot(_ region: ScreenRegion, pointResolution: Bool = false) async -> CGImage? {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
               let filter = filter(for: region, in: content) else { return nil }
         let config = SCStreamConfiguration()
         config.sourceRect = region.sourceRect
-        (config.width, config.height) = region.pixelSize
-        config.scalesToFit = false
+        let size = pointResolution ? (Int(region.frame.width), Int(region.frame.height)) : captureSize(region)
+        (config.width, config.height) = size
+        config.scalesToFit = size != region.pixelSize
+        config.preservesAspectRatio = !config.scalesToFit
         config.captureResolution = .best
         config.showsCursor = false
         config.colorSpaceName = CGColorSpace.sRGB
@@ -56,7 +58,7 @@ final class Recording {
     /// The region's display with Toma's own windows left out.
     private static func filter(for region: ScreenRegion, in content: SCShareableContent) -> SCContentFilter? {
         guard let display = content.displays.first(where: { $0.displayID == region.displayID }) else { return nil }
-        let me = content.applications.filter { $0.processID == getpid() }
+        let me = content.applications.filter { $0.processID == getpid() || $0.bundleIdentifier == "app.toma" }
         return SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
     }
 
@@ -66,7 +68,8 @@ final class Recording {
     ///
     /// Toma's own app is excluded from the filter — this, not window sharingType, is what keeps
     /// the veil, frame and card out of the video.
-    static func start(_ region: ScreenRegion) async throws(TomaError) -> Recording {
+    static func start(_ region: ScreenRegion, cursor: CursorSettings = Preferences.cursor,
+                      audio: Preferences.Audio = Preferences.audio, format: Format? = nil) async throws(TomaError) -> Recording {
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -84,8 +87,8 @@ final class Recording {
         config.preservesAspectRatio = !scaled       // fills the frame exactly; the rounding is < 1 px
         config.captureResolution = .best
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        config.showsCursor = true
-        let audio = Preferences.audio
+        // Leave the native zero-copy path untouched unless we need to draw a custom pointer.
+        config.showsCursor = cursor.visible && !cursor.usesEffects
         config.capturesAudio = audio != .none
         config.excludesCurrentProcessAudio = true
         config.captureMicrophone = audio == .systemAndMicrophone
@@ -100,7 +103,8 @@ final class Recording {
         try? FileManager.default.createDirectory(at: Library.scratch, withIntermediateDirectories: true)
         let engine: Engine
         do {
-            engine = try Engine(region: region, audio: audio)
+            let renderer = cursor.usesEffects ? try CursorRenderer(region: region, settings: cursor) : nil
+            engine = try Engine(region: region, audio: audio, cursor: renderer, format: format)
         } catch {
             throw .streamFailed(underlying: "\(error)")
         }
@@ -112,20 +116,45 @@ final class Recording {
             if audio == .systemAndMicrophone { try stream.addStreamOutput(engine, type: .microphone, sampleHandlerQueue: engine.queue) }
             try await stream.startCapture()
         } catch {
-            engine.abandon()
+            engine.abortStart()
             throw .streamFailed(underlying: error.localizedDescription)
         }
         // ScreenCaptureKit sends the first frame right away, even for a still screen.
-        let first = Task { await engine.started.value }
-        let timeout = Task { try? await Task.sleep(for: .seconds(2)); engine.started.resolve(.ok) }
-        let outcome = await first.value
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(2))
+            engine.started.resolve(.failed("no video frame in 2 seconds"))
+        }
+        let outcome = await engine.started.value
         timeout.cancel()
-        if case .failed(let reason) = outcome {
+        switch outcome {
+        case .ok(let start):
+            if cursor.usesEffects, cursor.smooth || cursor.highlightClicks || cursor.hideWhenIdle {
+                monitorClicks(for: engine)
+            }
+            return Recording(stream: stream, engine: engine, startTime: start)
+        case .failed(let reason):
+            engine.abortStart()
             try? await stream.stopCapture()
-            engine.abandon()
             throw .streamFailed(underlying: reason)
         }
-        return Recording(stream: stream, engine: engine)
+    }
+
+    /// Only observe button presses during a capture that needs them. Aggregate event
+    /// counts can arrive several frames late, after the pointer has left its target.
+    private static func monitorClicks(for engine: Engine) {
+        guard let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak engine] event in
+            if let point = event.cgEvent?.unflippedLocation { engine?.didClick(at: point) }
+        }) else { return }
+        Task {
+            _ = await engine.finished.value
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    /// Include the first frame and the time taken to create the menu-bar indicator
+    /// in an agent's requested duration. ScreenCaptureKit timestamps use the host clock.
+    var elapsed: Double {
+        max(0, (CMClockGetTime(CMClockGetHostTimeClock()) - startTime).seconds)
     }
 
     /// Requests the end of the recording. Idempotent and non-blocking: the first call stops the
@@ -140,6 +169,7 @@ final class Recording {
         stopRequested = true
         let stream = self.stream, engine = self.engine
         let end = CMClockGetTime(CMClockGetHostTimeClock())
+        engine.stopCursor()
         Task {
             try? await stream.stopCapture()
             engine.finish(at: end)
@@ -202,11 +232,13 @@ final class Recording {
 
     private let stream: SCStream
     private let engine: Engine
+    private let startTime: CMTime
     private var stopRequested = false
 
-    private init(stream: SCStream, engine: Engine) {
+    private init(stream: SCStream, engine: Engine, startTime: CMTime) {
         self.stream = stream
         self.engine = engine
+        self.startTime = startTime
     }
 }
 
@@ -236,7 +268,7 @@ nonisolated struct Clip: Sendable {
 }
 
 nonisolated enum Outcome: Sendable {
-    case ok
+    case ok(CMTime)
     case failed(String)
 }
 
@@ -257,6 +289,12 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
     private let width: Int, height: Int
     private let master: LiveFile
     private let audioTracks: Int
+    // Effects only. Keep at most one clean surface for pointer-only frames on a still desktop.
+    private let cursor: CursorRenderer?
+    private var clean: CVPixelBuffer?
+    private var screenChanged = false
+    private var ticker: DispatchSourceTimer?
+    private var cursorStopped = false
     /// Set once before capture starts; changed only to halve the frame rate under pressure.
     var configuration: SCStreamConfiguration?
     // Touched only on `queue`.
@@ -273,8 +311,9 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
     /// The capture buffers seen so far: ScreenCaptureKit's pool, `queueDepth` of them at most.
     private var surfaces: [IOSurfaceID: IOSurfaceRef] = [:]
 
-    init(region: ScreenRegion, audio: Preferences.Audio) throws {
+    init(region: ScreenRegion, audio: Preferences.Audio, cursor: CursorRenderer?, format: Format?) throws {
         self.region = region
+        self.cursor = cursor
         let (width, height) = Recording.captureSize(region)
         (self.width, self.height) = (width, height)
         let id = UUID().uuidString
@@ -290,9 +329,12 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
                                 quality: quality, width: width, height: height, audio: sources)
         }
         master = try file("mp4", .h264, quality: 0.65)
+        // The menu lets people decide after recording. Agents know the format in advance.
         if width * height <= Recording.extrasPixelLimit {
-            hevc = Recording.hasHardwareHEVC ? try? file("hevc", .hevc, quality: 0.6) : nil
-            source = try? file("source", .h264, quality: 0.9)
+            if (format == nil || format == .hevc) && Recording.hasHardwareHEVC {
+                hevc = try? file("hevc", .hevc, quality: 0.6)
+            }
+            if format == nil || format == .gif { source = try? file("source", .h264, quality: 0.9) }
         }
     }
 
@@ -301,26 +343,92 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
         switch type {
         case .screen:
             guard Self.isNewFrame(sample) else { return }
-            let time = sample.presentationTimeStamp
-            if sessionStart == nil {
-                sessionStart = time
-                for file in files { file.startSession(at: time) }
-                started.resolve(.ok)
+            if cursor == nil {
+                append(sample, stream: stream)
+            } else if !cursorStopped {
+                clean = sample.imageBuffer
+                screenChanged = true
+                if ticker == nil {
+                    render(at: sample.presentationTimeStamp, stream: stream)
+                    let timer = DispatchSource.makeTimerSource(queue: queue)
+                    timer.setEventHandler { [weak self, weak stream] in
+                        guard let self, let stream else { return }
+                        self.render(at: CMClockGetTime(CMClockGetHostTimeClock()), stream: stream)
+                    }
+                    ticker = timer
+                    scheduleTicks()
+                    timer.resume()
+                }
             }
-            guard time > lastFrame || !lastFrame.isValid else { return }
-            lastFrame = time
-            var strained = backlog(sample) >= Recording.queueDepth - 2
-            for file in files where !file.appendVideo(sample) {
-                strained = true
-                if file === master { dropped += 1 }
-            }
-            if strained { relieve(at: time, stream: stream) }
         case .audio, .microphone:
             guard let start = sessionStart, sample.presentationTimeStamp >= start else { return }
             for file in files { file.appendAudio(sample, from: type) }
         @unknown default:
             break
         }
+    }
+
+    // SCK emits no new screen samples on an idle desktop with showsCursor = false.
+    // Drive both the screen and pointer from one clock rather than interleaving two timelines.
+    private func scheduleTicks() {
+        let interval = DispatchTimeInterval.nanoseconds(1_000_000_000 / (halved ? 30 : 60))
+        ticker?.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(1))
+    }
+
+    private func render(at time: CMTime, stream: SCStream) {
+        guard let cursor, let clean else { return }
+        do {
+            guard let frame = try cursor.sample(clean, at: time, screenChanged: screenChanged) else { return }
+            screenChanged = false
+            append(frame, stream: stream)
+        } catch {
+            // A full pool is another form of encoder back-pressure. Retry on the next tick.
+            if !lastFrame.isValid { started.resolve(.failed("cursor rendering failed")) }
+            dropped += 1
+            relieve(at: time, stream: stream)
+        }
+    }
+
+    private func append(_ sample: CMSampleBuffer, stream: SCStream) {
+        let time = sample.presentationTimeStamp
+        guard time > lastFrame || !lastFrame.isValid else { return }
+        if sessionStart == nil {
+            sessionStart = time
+            for file in files { file.startSession(at: time) }
+        }
+        var strained = backlog(sample) >= Recording.queueDepth - 2
+        for file in files {
+            if file.appendVideo(sample) {
+                if file === master {
+                    if !lastFrame.isValid { started.resolve(.ok(sessionStart ?? time)) }
+                    lastFrame = time
+                }
+            } else {
+                strained = true
+                if file === master {
+                    dropped += 1
+                    screenChanged = true
+                }
+            }
+        }
+        if strained { relieve(at: time, stream: stream) }
+    }
+
+    func stopCursor() {
+        queue.async { [self] in cancelTicks() }
+    }
+
+    func didClick(at point: CGPoint) {
+        queue.async { [self] in
+            if !cursorStopped { cursor?.pendingClick = point }
+        }
+    }
+
+    private func cancelTicks() {
+        cursorStopped = true
+        ticker?.cancel()
+        ticker = nil
+        clean = nil
     }
 
     /// How many capture buffers are still held, this one included. Encoders keep a frame's buffer
@@ -351,6 +459,7 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
             DispatchQueue.global(qos: .utility).async { for file in dropped.value { file.cancel() } }
         } else if !halved, let configuration {
             halved = true
+            scheduleTicks()
             configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
             stream.updateConfiguration(configuration) { _ in }
         }
@@ -375,6 +484,7 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
         queue.async { [self] in
             guard !finishing else { return }
             finishing = true
+            cancelTicks()
             surfaces.removeAll()
             guard let start = sessionStart, lastFrame.isValid else {
                 abandon()
@@ -398,8 +508,17 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
         }
     }
 
+    func abortStart() {
+        queue.async { [self] in
+            guard !finishing else { return }
+            finishing = true
+            cancelTicks()
+            abandon()
+        }
+    }
+
     /// Deletes every file; for starts that failed and recordings without a single frame.
-    func abandon() {
+    private func abandon() {
         for file in files { file.cancel() }
     }
 
@@ -413,10 +532,11 @@ private nonisolated final class Engine: NSObject, SCStreamOutput, SCStreamDelega
 
 /// One file being written live: a hardware video encode of the captured frames plus one AAC
 /// track per audio source. Used only on Engine's queue.
-private nonisolated final class LiveFile {
+nonisolated final class LiveFile {
     let url: URL
     private let writer: AVAssetWriter
     private let video: AVAssetWriterInput
+    private var lastVideo: CMSampleBuffer?
     private var audio: [SCStreamOutputType: AVAssetWriterInput] = [:]
     private(set) var succeeded = false
 
@@ -470,9 +590,9 @@ private nonisolated final class LiveFile {
     /// Real time: a frame the encoder can't take right now is dropped rather than queued.
     /// Returns false only for that: the encoder refused it.
     func appendVideo(_ sample: CMSampleBuffer) -> Bool {
-        guard writer.status == .writing else { return true }
-        guard video.isReadyForMoreMediaData else { return false }
-        video.append(sample)
+        guard writer.status == .writing, video.isReadyForMoreMediaData else { return false }
+        guard video.append(sample) else { return false }
+        lastVideo = sample
         return true
     }
 
@@ -483,6 +603,18 @@ private nonisolated final class LiveFile {
 
     func finish(at end: CMTime, done: @escaping @Sendable () -> Void) {
         guard writer.status == .writing else { done(); return }
+        // A duration marker / endSession can leave an empty edit that non-Apple
+        // players skip. Hold the last image through a still tail with one real sample.
+        let interval = CMTime(value: 1, timescale: 60)
+        let at = end - interval
+        if let lastVideo, at - lastVideo.presentationTimeStamp > interval, video.isReadyForMoreMediaData,
+           let image = lastVideo.imageBuffer, let description = lastVideo.formatDescription {
+            let timing = CMSampleTimingInfo(duration: interval, presentationTimeStamp: at, decodeTimeStamp: .invalid)
+            if let tail = try? CMSampleBuffer(imageBuffer: image, formatDescription: description, sampleTiming: timing) {
+                video.append(tail)
+            }
+        }
+        lastVideo = nil
         video.markAsFinished()
         for input in audio.values { input.markAsFinished() }
         writer.endSession(atSourceTime: end)
