@@ -137,6 +137,18 @@ If you have a development certificate, `build.sh` signs with it, so the Screen R
 survives rebuilds. With a Developer ID certificate and a notarytool profile, `./build.sh dmg` also
 notarizes and staples the disk image.
 
+## Publish a release
+
+On the signing Mac, sign in with `gh auth login` and `npx wrangler@4 login` once.
+Update `VERSION` and `CHANGELOG.md`, commit and push to `main`, then run
+`./scripts/release.sh` from the repository root. After publishing the notarized DMG,
+the script deploys the website and its functions to Cloudflare Pages using the Mac's
+Wrangler session. GitHub Actions needs no Cloudflare credentials.
+
+To publish a website change or retry a failed deployment, run
+`./scripts/deploy-landing.sh` on an up-to-date `main`. It publishes committed files
+and fills in the latest release version and download size in both languages.
+
 ## How it's built
 
 One Swift module, organised by what each part knows.
